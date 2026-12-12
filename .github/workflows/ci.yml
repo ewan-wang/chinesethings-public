@@ -36,6 +36,9 @@ jobs:
       - name: Check shell syntax
         run: bash -n docker/*.sh scripts/ci/smoke.sh
 
+      - name: Test GHCR release preflight policy
+        run: python3 scripts/release/test_check_ghcr_package.py
+
       - name: Build local image for this native architecture
         env:
           PLATFORM: linux/${{ matrix.arch }}

@@ -1,0 +1,11 @@
+.env
+.env.*
+*.sql
+*.sql.gz
+*.wpress
+backup/
+backups/
+dumps/
+artifacts/
+*.dockerbuild
+wp-content/uploads/

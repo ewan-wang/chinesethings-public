@@ -1,0 +1,12 @@
+.git
+.github
+artifacts
+backup
+backups
+dumps
+*.sql
+*.sql.gz
+*.wpress
+.env
+.env.*
+wp-content/uploads

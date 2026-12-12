@@ -1,0 +1,1 @@
+<footer class="site-footer"><div class="wrap footer-inner"><a class="brand" href="<?php echo esc_url(home_url('/')); ?>">Chinese<span>Things</span></a><p>Thoughtful connected living.</p><a href="<?php echo esc_url(home_url('/#compatibility')); ?>">Compatibility information</a></div></footer><?php wp_footer(); ?></body></html>

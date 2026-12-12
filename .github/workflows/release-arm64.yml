@@ -1,0 +1,170 @@
+name: Publish immutable ARM64 image
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish only after the private GHCR package checks pass
+        type: boolean
+        required: true
+        default: false
+      confirm_private_package_access:
+        description: Confirm package visibility and access/inheritance settings were reviewed
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chinesethings-ghcr-arm64-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ewan-wang/chinesethings-public' &&
+      github.actor == 'ewan-wang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      publish_allowed: ${{ steps.package.outputs.publish_allowed }}
+      image_tag: ${{ steps.package.outputs.image_tag }}
+    steps:
+      - name: Check out source without persisting credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail closed unless manually dispatched from trusted main
+        env:
+          GH_EVENT: ${{ github.event_name }}
+          GH_REF: ${{ github.ref }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_ACTOR: ${{ github.actor }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GH_EVENT" == "workflow_dispatch" ]]
+          [[ "$GH_REF" == "refs/heads/main" ]]
+          [[ "$GH_REPOSITORY" == "ewan-wang/chinesethings-public" ]]
+          [[ "$GH_ACTOR" == "ewan-wang" ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Verify private package policy and unused source tag
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ inputs.publish }}
+          CONFIRM_PRIVATE_PACKAGE_ACCESS: ${{ inputs.confirm_private_package_access }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: python3 scripts/release/check_ghcr_package.py
+
+  publish-arm64:
+    needs: preflight
+    if: >-
+      needs.preflight.outputs.publish_allowed == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ewan-wang/chinesethings-public' &&
+      github.actor == 'ewan-wang'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image_tag: ${{ needs.preflight.outputs.image_tag }}
+    steps:
+      - name: Check out source without persisting credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR with the repository-scoped token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+
+      - name: Build and push ARM64 image once under the full source SHA
+        id: build
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          IMAGE_TAG: ${{ needs.preflight.outputs.image_tag }}
+          IMAGE: ghcr.io/ewan-wang/chinesethings-public
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$IMAGE_TAG" == "$SOURCE_SHA-arm64" ]]
+          docker buildx build \
+            --platform linux/arm64 \
+            --provenance=false --sbom=false \
+            --metadata-file "$RUNNER_TEMP/arm64-metadata.json" \
+            --tag "$IMAGE:$IMAGE_TAG" \
+            --push .
+          digest=$(jq -er '."containerimage.digest"' "$RUNNER_TEMP/arm64-metadata.json")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            printf '%s\n' '## ARM64 image publication'
+            printf -- '- Source commit: `%s`\n' "$SOURCE_SHA"
+            printf -- '- Registry tag: `%s:%s`\n' "$IMAGE" "$IMAGE_TAG"
+            printf -- '- Immutable reference: `%s@%s`\n' "$IMAGE" "$digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove registry credentials from the runner
+        if: always()
+        run: docker logout ghcr.io || true
+
+  attest:
+    needs: [preflight, publish-arm64]
+    if: >-
+      needs.publish-arm64.result == 'success' &&
+      needs.preflight.outputs.publish_allowed == 'true' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ewan-wang/chinesethings-public' &&
+      github.actor == 'ewan-wang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Create GitHub-native provenance for the exact ARM64 digest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ghcr.io/ewan-wang/chinesethings-public
+          subject-digest: ${{ needs.publish-arm64.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Record the attested immutable image reference
+        env:
+          IMAGE: ghcr.io/ewan-wang/chinesethings-public
+          IMAGE_TAG: ${{ needs.publish-arm64.outputs.image_tag }}
+          IMAGE_DIGEST: ${{ needs.publish-arm64.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          {
+            printf '%s\n' '## Attested ARM64 release'
+            printf -- '- Tag (locator only): `%s:%s`\n' "$IMAGE" "$IMAGE_TAG"
+            printf -- '- Use this immutable reference: `%s@%s`\n' "$IMAGE" "$IMAGE_DIGEST"
+            echo '- GitHub-native SLSA build provenance was generated and attached to this digest.'
+          } >> "$GITHUB_STEP_SUMMARY"

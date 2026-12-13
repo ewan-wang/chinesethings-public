@@ -70,8 +70,7 @@ class AuditImageTests(unittest.TestCase):
             self.audit(
                 [make_layer({"var/lib/app/config": "-----BEGIN PRIVATE KEY-----top-secret-value"})]
             )
-        self.assertIn("secrets", str(caught.exception))
-        self.assertIn("layer-0", str(caught.exception))
+        self.assertIn("secret-private-key@layer-0", str(caught.exception))
         self.assertNotIn("top-secret-value", str(caught.exception))
         self.assertNotIn("var/lib/app/config", str(caught.exception))
 
@@ -80,14 +79,14 @@ class AuditImageTests(unittest.TestCase):
             "config": {"Env": ["API_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"]},
             "rootfs": {"diff_ids": ["sha256:" + "0" * 64]},
         }
-        with self.assertRaisesRegex(ImageAuditError, "secrets"):
+        with self.assertRaisesRegex(ImageAuditError, "secret-github-token@image-config"):
             self.audit([make_layer({})], config=config)
 
     def test_detects_named_secret_assignments_without_disclosing_values(self):
         secret = "API_TOKEN=confidential-value-987654"
         with self.assertRaises(ImageAuditError) as caught:
             self.audit([make_layer({"opt/chinesethings-theme/config.php": secret})])
-        self.assertIn("secrets", str(caught.exception))
+        self.assertIn("secret-assignment@layer-0", str(caught.exception))
         self.assertNotIn("confidential-value-987654", str(caught.exception))
 
     def test_rejects_wordpress_uploads_and_database_files(self):
@@ -97,7 +96,7 @@ class AuditImageTests(unittest.TestCase):
             "var/www/html/wp-content/database.db",
             "var/www/html/wp-config.php",
         ):
-            with self.subTest(path=path), self.assertRaisesRegex(ImageAuditError, "wordpress-data"):
+            with self.subTest(path=path), self.assertRaisesRegex(ImageAuditError, "wordpress-"):
                 self.audit([make_layer({path: "fixture data"})])
 
     def test_rejects_repository_and_operations_files(self):
@@ -106,11 +105,11 @@ class AuditImageTests(unittest.TestCase):
             "opt/chinesethings-theme/.github/workflows/release.yml",
             "opt/chinesethings-theme/README.md",
         ):
-            with self.subTest(path=path), self.assertRaisesRegex(ImageAuditError, "internal-files"):
+            with self.subTest(path=path), self.assertRaisesRegex(ImageAuditError, "internal-"):
                 self.audit([make_layer({path: "internal source"})])
 
     def test_rejects_unapproved_theme_media_but_allows_svg_art(self):
-        with self.assertRaisesRegex(ImageAuditError, "inappropriate-assets"):
+        with self.assertRaisesRegex(ImageAuditError, "inappropriate-theme-media"):
             self.audit([make_layer({"opt/chinesethings-theme/assets/photo.jpg": "image"})])
 
     def test_rejects_active_or_remote_svg_content(self):
@@ -119,7 +118,7 @@ class AuditImageTests(unittest.TestCase):
             '<svg><image href="https://example.invalid/asset.png"/></svg>',
         ):
             with self.subTest(content=content), self.assertRaisesRegex(
-                ImageAuditError, "inappropriate-assets"
+                ImageAuditError, "inappropriate-theme-svg"
             ):
                 self.audit([make_layer({"opt/chinesethings-theme/assets/scene.svg": content})])
 
@@ -130,7 +129,7 @@ class AuditImageTests(unittest.TestCase):
             member.type = tarfile.SYMTYPE
             member.linkname = "/etc/passwd"
             layer.addfile(member)
-        with self.assertRaisesRegex(ImageAuditError, "inappropriate-assets"):
+        with self.assertRaisesRegex(ImageAuditError, "inappropriate-theme-symlink"):
             self.audit([output.getvalue()])
 
     def test_requires_exact_image_tag_in_archive(self):

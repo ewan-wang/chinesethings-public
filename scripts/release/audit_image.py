@@ -14,14 +14,17 @@ from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 
-SECRET_PATTERNS = tuple(
-    re.compile(pattern, re.IGNORECASE)
-    for pattern in (
-        rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
-        rb"\bAKIA[0-9A-Z]{16}\b",
-        rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
-        rb"\b(?:[a-z0-9]+[_-])*(?:password|passwd|secret|token|api[_-]?key|access[_-]?(?:key|token)|auth[_-]?token|credential|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?(?!\$|%|\{)([A-Za-z0-9+/=_-]{8,})",
-    )
+SECRET_PATTERNS = (
+    ("secret-private-key", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----", re.IGNORECASE)),
+    ("secret-cloud-key-id", re.compile(rb"\bAKIA[0-9A-Z]{16}\b", re.IGNORECASE)),
+    ("secret-github-token", re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", re.IGNORECASE)),
+    (
+        "secret-assignment",
+        re.compile(
+            rb"\b(?:[a-z0-9]+[_-])*(?:password|passwd|secret|token|api[_-]?key|access[_-]?(?:key|token)|auth[_-]?token|credential|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?(?!\$|%|\{)([A-Za-z0-9+/=_-]{8,})",
+            re.IGNORECASE,
+        ),
+    ),
 )
 SECRET_OVERLAP = 512
 SECRET_CHUNK = 1024 * 1024
@@ -36,7 +39,6 @@ INTERNAL_ROOT_FILES = {
     "gemini.md",
     "readme.md",
 }
-INTERNAL_PARTS = {".git", ".github", ".hg", ".svn", "node_modules", "__pycache__"}
 THEME_SUFFIXES = {".css", ".php", ".svg"}
 UNAPPROVED_THEME_MEDIA = re.compile(r"\.(?:avif|bmp|gif|ico|jpe?g|mp[34]|pdf|png|webp|woff2?|ttf|otf|zip)$", re.I)
 MAX_THEME_SVG_BYTES = 4 * 1024 * 1024
@@ -71,24 +73,32 @@ def _path_categories(parts: tuple[str, ...], *, is_directory: bool) -> set[str]:
     if not lowered:
         return categories
 
-    if any(part in INTERNAL_PARTS for part in lowered):
-        categories.add("internal-files")
-    if lowered[0] in INTERNAL_ROOTS or lowered[-1] in INTERNAL_ROOT_FILES:
-        categories.add("internal-files")
+    if any(part in {".git", ".hg", ".svn"} for part in lowered):
+        categories.add("internal-version-control")
+    if ".github" in lowered:
+        categories.add("internal-ci-config")
+    if any(part in {"node_modules", "__pycache__"} for part in lowered):
+        categories.add("internal-development-files")
+    if lowered[0] in INTERNAL_ROOTS:
+        categories.add("internal-repository-directory")
+    if lowered[-1] in INTERNAL_ROOT_FILES:
+        categories.add("internal-repository-file")
     if any(part == ".env" or part.startswith(".env.") for part in lowered):
-        categories.add("internal-files")
+        categories.add("internal-environment-file")
 
     for index, part in enumerate(lowered[:-1]):
         if part == "wp-content" and lowered[index + 1] in {"uploads", "cache", "upgrade", "backup", "backups"}:
             if len(lowered) > index + 2 or not is_directory:
-                categories.add("wordpress-data")
+                categories.add("wordpress-user-data-directory")
         if part in {"var", "srv", "usr"} and index + 1 < len(lowered) and lowered[index + 1] in {"lib", "data"}:
             if any(item in {"mysql", "mariadb", "postgresql"} for item in lowered[index + 2 :]):
-                categories.add("wordpress-data")
+                categories.add("wordpress-database-directory")
 
     basename = lowered[-1]
-    if basename == "wp-config.php" or basename.endswith(DATABASE_SUFFIXES):
-        categories.add("wordpress-data")
+    if basename == "wp-config.php":
+        categories.add("wordpress-config")
+    if basename.endswith(DATABASE_SUFFIXES):
+        categories.add("wordpress-database-file")
     if "wp-content" in lowered:
         wp_content_index = lowered.index("wp-content")
         data_parts = lowered[wp_content_index + 1 :]
@@ -97,30 +107,31 @@ def _path_categories(parts: tuple[str, ...], *, is_directory: bool) -> set[str]:
             and (index < len(data_parts) - 1 or not is_directory)
             for index, segment in enumerate(data_parts)
         ):
-            categories.add("wordpress-data")
+            categories.add("wordpress-user-data-directory")
 
     theme_index = next((i for i, part in enumerate(lowered) if part == "chinesethings-theme"), None)
     if theme_index is not None and not is_directory:
         suffix = PurePosixPath(basename).suffix.casefold()
         if suffix not in THEME_SUFFIXES:
-            categories.add("inappropriate-assets")
+            categories.add("inappropriate-theme-extension")
         if UNAPPROVED_THEME_MEDIA.search(basename):
-            categories.add("inappropriate-assets")
+            categories.add("inappropriate-theme-media")
     return categories
 
 
-def _content_categories(stream: BinaryIO) -> set[str]:
-    categories: set[str] = set()
+def _content_findings(stream: BinaryIO) -> set[str]:
+    findings: set[str] = set()
     tail = b""
     while True:
         chunk = stream.read(SECRET_CHUNK)
         if not chunk:
             break
         window = tail + chunk
-        if any(pattern.search(window) for pattern in SECRET_PATTERNS):
-            categories.add("secrets")
+        for finding, pattern in SECRET_PATTERNS:
+            if pattern.search(window):
+                findings.add(finding)
         tail = window[-SECRET_OVERLAP:]
-    return categories
+    return findings
 
 
 def _read_member(archive: tarfile.TarFile, name: str) -> bytes:
@@ -141,12 +152,12 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
         for member in layer:
             parts = _safe_archive_path(member.name)
             if parts is None:
-                categories.add("internal-files")
+                categories.add("internal-unsafe-path")
                 continue
             categories.update(_path_categories(parts, is_directory=member.isdir()))
             in_theme = len(parts) > 1 and parts[0].casefold() == "opt" and parts[1].casefold() == "chinesethings-theme"
             if in_theme and (member.issym() or member.islnk()):
-                categories.add("inappropriate-assets")
+                categories.add("inappropriate-theme-symlink")
             if not member.isfile():
                 continue
             stream = layer.extractfile(member)
@@ -155,15 +166,15 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
                 continue
             files_scanned += 1
             with stream:
-                categories.update(_content_categories(stream))
+                categories.update(_content_findings(stream))
                 if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
                     if member.size > MAX_THEME_SVG_BYTES:
-                        categories.add("inappropriate-assets")
+                        categories.add("inappropriate-theme-size")
                     else:
                         stream.seek(0)
                         svg_content = stream.read(MAX_THEME_SVG_BYTES)
                         if UNSAFE_SVG.search(svg_content):
-                            categories.add("inappropriate-assets")
+                            categories.add("inappropriate-theme-svg")
     return categories, files_scanned
 
 
@@ -181,7 +192,7 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
                 raise ImageAuditError("invalid-archive")
             names = set(outer_names)
             manifest_bytes = _read_member(archive, "manifest.json")
-            manifest_categories = _content_categories(io.BytesIO(manifest_bytes))
+            manifest_categories = _content_findings(io.BytesIO(manifest_bytes))
             categories.update(manifest_categories)
             findings.update(f"{category}@manifest" for category in manifest_categories)
             manifest = json.loads(manifest_bytes)
@@ -202,7 +213,7 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
             if _safe_archive_path(config_name) is None or any(_safe_archive_path(layer) is None for layer in layers):
                 raise ImageAuditError("invalid-archive")
             config_bytes = _read_member(archive, config_name)
-            config_categories = _content_categories(io.BytesIO(config_bytes))
+            config_categories = _content_findings(io.BytesIO(config_bytes))
             categories.update(config_categories)
             findings.update(f"{category}@image-config" for category in config_categories)
             config = json.loads(config_bytes)
@@ -216,7 +227,7 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
                     if stream is None:
                         raise ImageAuditError("invalid-archive")
                     with stream:
-                        extra_categories = _content_categories(stream)
+                        extra_categories = _content_findings(stream)
                     categories.update(extra_categories)
                     findings.update(f"{category}@archive-metadata" for category in extra_categories)
             for layer_index, layer_name in enumerate(layers):

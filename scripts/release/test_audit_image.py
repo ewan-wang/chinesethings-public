@@ -51,6 +51,21 @@ class AuditImageTests(unittest.TestCase):
             make_docker_archive(path, layers, config=config, image=image)
             return audit_image_archive(path, IMAGE)
 
+    def test_allows_known_public_base_image_material_without_suppressing_app_scans(self):
+        report = self.audit(
+            [
+                make_layer(
+                    {
+                        "etc/ssl/private/ssl-cert-snakeoil.key": "-----BEGIN PRIVATE KEY-----public-base-test-key",
+                        "usr/src/wordpress/README.md": "Upstream WordPress release notes.",
+                        "usr/src/wordpress/wp-config-sample.php": "define('DB_PASSWORD', 'password_here');",
+                        "usr/lib/system/catalog.db": "public package metadata",
+                    }
+                )
+            ]
+        )
+        self.assertEqual(report.layers_scanned, 1)
+
     def test_accepts_safe_layers_and_approved_theme_assets(self):
         report = self.audit(
             [

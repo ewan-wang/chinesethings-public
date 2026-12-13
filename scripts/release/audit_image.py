@@ -28,7 +28,9 @@ SECRET_PATTERNS = (
 )
 SECRET_OVERLAP = 512
 SECRET_CHUNK = 1024 * 1024
-DATABASE_SUFFIXES = (".sql", ".sql.gz", ".wpress", ".db", ".sqlite", ".sqlite3", ".ibd", ".ibdata")
+DATABASE_DUMP_SUFFIXES = (".sql", ".sql.gz", ".wpress")
+DATABASE_STORE_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".ibd", ".ibdata")
+SAFE_PRIVATE_KEY_PATHS = {"etc/ssl/private/ssl-cert-snakeoil.key"}
 INTERNAL_ROOTS = {"artifacts", "backup", "backups", "docs", "dumps", "k8s", "scripts"}
 INTERNAL_ROOT_FILES = {
     ".dockerignore",
@@ -81,7 +83,8 @@ def _path_categories(parts: tuple[str, ...], *, is_directory: bool) -> set[str]:
         categories.add("internal-development-files")
     if lowered[0] in INTERNAL_ROOTS:
         categories.add("internal-repository-directory")
-    if lowered[-1] in INTERNAL_ROOT_FILES:
+    is_theme_path = len(lowered) > 1 and lowered[0] == "opt" and lowered[1] == "chinesethings-theme"
+    if lowered[-1] in INTERNAL_ROOT_FILES and (len(lowered) == 1 or is_theme_path):
         categories.add("internal-repository-file")
     if any(part == ".env" or part.startswith(".env.") for part in lowered):
         categories.add("internal-environment-file")
@@ -97,7 +100,10 @@ def _path_categories(parts: tuple[str, ...], *, is_directory: bool) -> set[str]:
     basename = lowered[-1]
     if basename == "wp-config.php":
         categories.add("wordpress-config")
-    if basename.endswith(DATABASE_SUFFIXES):
+    if basename.endswith(DATABASE_DUMP_SUFFIXES) or (
+        basename.endswith(DATABASE_STORE_SUFFIXES)
+        and ("wp-content" in lowered or any(part in {"mysql", "mariadb", "postgresql"} for part in lowered))
+    ):
         categories.add("wordpress-database-file")
     if "wp-content" in lowered:
         wp_content_index = lowered.index("wp-content")
@@ -166,7 +172,10 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
                 continue
             files_scanned += 1
             with stream:
-                categories.update(_content_findings(stream))
+                content_findings = _content_findings(stream)
+                if "/".join(parts).casefold() in SAFE_PRIVATE_KEY_PATHS:
+                    content_findings.discard("secret-private-key")
+                categories.update(content_findings)
                 if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
                     if member.size > MAX_THEME_SVG_BYTES:
                         categories.add("inappropriate-theme-size")

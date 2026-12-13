@@ -85,7 +85,7 @@ class AuditImageTests(unittest.TestCase):
             self.audit(
                 [make_layer({"var/lib/app/config": "-----BEGIN PRIVATE KEY-----top-secret-value"})]
             )
-        self.assertIn("secret-private-key@layer-0", str(caught.exception))
+        self.assertIn("secret-private-key@root-var@layer-0", str(caught.exception))
         self.assertNotIn("top-secret-value", str(caught.exception))
         self.assertNotIn("var/lib/app/config", str(caught.exception))
 
@@ -101,7 +101,7 @@ class AuditImageTests(unittest.TestCase):
         secret = "API_TOKEN=confidential-value-987654"
         with self.assertRaises(ImageAuditError) as caught:
             self.audit([make_layer({"opt/chinesethings-theme/config.php": secret})])
-        self.assertIn("secret-assignment@layer-0", str(caught.exception))
+        self.assertIn("secret-assignment@root-opt@layer-0", str(caught.exception))
         self.assertNotIn("confidential-value-987654", str(caught.exception))
 
     def test_rejects_wordpress_uploads_and_database_files(self):

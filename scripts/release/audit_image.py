@@ -151,8 +151,9 @@ def _read_member(archive: tarfile.TarFile, name: str) -> bytes:
         return stream.read()
 
 
-def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
+def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
     categories: set[str] = set()
+    findings: set[str] = set()
     files_scanned = 0
     with tarfile.open(fileobj=layer_stream, mode="r:*") as layer:
         for member in layer:
@@ -160,10 +161,13 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
             if parts is None:
                 categories.add("internal-unsafe-path")
                 continue
-            categories.update(_path_categories(parts, is_directory=member.isdir()))
+            path_categories = _path_categories(parts, is_directory=member.isdir())
+            categories.update(path_categories)
+            findings.update(f"{category}@root-{parts[0].casefold()}" for category in path_categories)
             in_theme = len(parts) > 1 and parts[0].casefold() == "opt" and parts[1].casefold() == "chinesethings-theme"
             if in_theme and (member.issym() or member.islnk()):
                 categories.add("inappropriate-theme-symlink")
+                findings.add("inappropriate-theme-symlink@root-opt")
             if not member.isfile():
                 continue
             stream = layer.extractfile(member)
@@ -176,15 +180,18 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
                 if "/".join(parts).casefold() in SAFE_PRIVATE_KEY_PATHS:
                     content_findings.discard("secret-private-key")
                 categories.update(content_findings)
+                findings.update(f"{finding}@root-{parts[0].casefold()}" for finding in content_findings)
                 if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
                     if member.size > MAX_THEME_SVG_BYTES:
                         categories.add("inappropriate-theme-size")
+                        findings.add("inappropriate-theme-size@root-opt")
                     else:
                         stream.seek(0)
                         svg_content = stream.read(MAX_THEME_SVG_BYTES)
                         if UNSAFE_SVG.search(svg_content):
                             categories.add("inappropriate-theme-svg")
-    return categories, files_scanned
+                            findings.add("inappropriate-theme-svg@root-opt")
+    return categories, findings, files_scanned
 
 
 def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditReport:
@@ -247,9 +254,9 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
                 if layer_stream is None:
                     raise ImageAuditError("invalid-archive")
                 with layer_stream:
-                    layer_categories, layer_files = _audit_layer(layer_stream)
+                    layer_categories, layer_findings, layer_files = _audit_layer(layer_stream)
                 categories.update(layer_categories)
-                findings.update(f"{category}@layer-{layer_index}" for category in layer_categories)
+                findings.update(f"{finding}@layer-{layer_index}" for finding in layer_findings)
                 files_scanned += layer_files
                 layers_scanned += 1
     except ImageAuditError:

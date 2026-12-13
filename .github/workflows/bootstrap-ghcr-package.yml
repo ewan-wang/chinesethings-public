@@ -1,0 +1,54 @@
+name: One-time GHCR package bootstrap
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  bootstrap:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'ewan-wang/chinesethings-public' &&
+      github.actor == 'ewan-wang'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    steps:
+      - name: Fail closed unless owner-dispatched on the public repository main branch
+        env:
+          GH_EVENT: ${{ github.event_name }}
+          GH_REF: ${{ github.ref }}
+          GH_REPOSITORY: ${{ github.repository }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          [[ "$GH_EVENT" == workflow_dispatch ]]
+          [[ "$GH_REF" == refs/heads/main ]]
+          [[ "$GH_REPOSITORY" == ewan-wang/chinesethings-public ]]
+          [[ "$GH_ACTOR" == ewan-wang ]]
+
+      - name: Build and push a harmless text-only scratch image, then delete its tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          IMAGE: ghcr.io/ewan-wang/chinesethings-public
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          [[ "$IMAGE" == ghcr.io/ewan-wang/chinesethings-public ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ && "$RUN_ATTEMPT" =~ ^[0-9]+$ ]]
+          image_tag=bootstrap-${RUN_ID}-${RUN_ATTEMPT}
+          context=$(mktemp -d "$RUNNER_TEMP/ghcr-bootstrap.XXXXXX")
+          trap 'rm -rf "$context"; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf 'FROM scratch\nCOPY bootstrap.txt /bootstrap.txt\n' > "$context/Dockerfile"
+          printf 'GHCR package bootstrap only; no application content.\n' > "$context/bootstrap.txt"
+          printf "%s" "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false --tag "$IMAGE:$image_tag" --push "$context"
+          version_id=$(gh api --paginate "/user/packages/container/chinesethings-public/versions?per_page=100" --jq ".[] | select(any(.metadata.container.tags[]?; . == \"$image_tag\")) | .id" | head -n 1)
+          [[ "$version_id" =~ ^[0-9]+$ ]]
+          gh api --method DELETE "/user/packages/container/chinesethings-public/versions/$version_id"
+          echo "Pushed harmless text-only image $IMAGE:$image_tag and deleted its package version." >> "$GITHUB_STEP_SUMMARY"

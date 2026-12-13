@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import math
 import re
 import sys
 import tarfile
@@ -125,6 +126,24 @@ def _path_categories(parts: tuple[str, ...], *, is_directory: bool) -> set[str]:
     return categories
 
 
+def _looks_like_secret(value: bytes) -> bool:
+    value = value.strip(b"\\\"'` ").lower()
+    if not value or value.endswith(b"_here") or value.startswith((b"your_", b"put_your_", b"example", b"placeholder", b"dummy", b"change", b"replace")):
+        return False
+    if len(value) < 12:
+        return False
+    counts = {byte: value.count(bytes((byte,))) for byte in set(value)}
+    entropy = -sum((count / len(value)) * math.log2(count / len(value)) for count in counts.values())
+    classes = sum(
+        (
+            any(48 <= byte <= 57 for byte in value),
+            any(65 <= byte <= 90 or 97 <= byte <= 122 for byte in value),
+            any(byte in b"+/=_-" for byte in value),
+        )
+    )
+    return len(counts) >= 8 and ((entropy >= 3.2 and classes >= 2) or (len(value) >= 24 and entropy >= 4.0))
+
+
 def _content_findings(stream: BinaryIO) -> set[str]:
     findings: set[str] = set()
     tail = b""
@@ -134,7 +153,10 @@ def _content_findings(stream: BinaryIO) -> set[str]:
             break
         window = tail + chunk
         for finding, pattern in SECRET_PATTERNS:
-            if pattern.search(window):
+            if any(
+                finding != "secret-assignment" or _looks_like_secret(match.group(1))
+                for match in pattern.finditer(window)
+            ):
                 findings.add(finding)
         tail = window[-SECRET_OVERLAP:]
     return findings
@@ -186,6 +208,9 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
                     content_findings.discard("secret-private-key")
                 categories.update(content_findings)
                 findings.update(f"{finding}@{scope}" for finding in content_findings)
+                if "secret-private-key" in content_findings:
+                    basename = PurePosixPath(member.name).name.casefold()
+                    findings.add(f"secret-private-key-name-{basename}@{scope}")
                 if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
                     if member.size > MAX_THEME_SVG_BYTES:
                         categories.add("inappropriate-theme-size")

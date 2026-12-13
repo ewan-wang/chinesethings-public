@@ -62,7 +62,7 @@ class AuditImageTests(unittest.TestCase):
                     {
                         "etc/ssl/private/ssl-cert-snakeoil.key": "-----BEGIN PRIVATE KEY-----public-base-test-key",
                         "usr/src/wordpress/README.md": "Upstream WordPress release notes.",
-                        "usr/src/wordpress/wp-config-sample.php": "define('DB_PASSWORD', 'password_here');",
+                        "usr/src/wordpress/wp-config-sample.php": "DB_PASSWORD=password_here; define('DB_PASSWORD', 'password_here');",
                         "usr/lib/system/catalog.db": "public package metadata",
                     }
                 )

@@ -216,9 +216,11 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
                     content_findings.discard("secret-private-key")
                 categories.update(content_findings)
                 findings.update(f"{finding}@{scope}" for finding in content_findings)
+                basename = PurePosixPath(member.name).name.casefold()
                 if "secret-private-key" in content_findings:
-                    basename = PurePosixPath(member.name).name.casefold()
                     findings.add(f"secret-private-key-name-{basename}@{scope}")
+                if "secret-assignment" in content_findings:
+                    findings.add(f"secret-assignment-name-{basename}@{scope}")
                 if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
                     if member.size > MAX_THEME_SVG_BYTES:
                         categories.add("inappropriate-theme-size")

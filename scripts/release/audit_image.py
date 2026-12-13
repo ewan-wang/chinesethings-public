@@ -163,7 +163,10 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
                 continue
             path_categories = _path_categories(parts, is_directory=member.isdir())
             categories.update(path_categories)
-            findings.update(f"{category}@root-{parts[0].casefold()}" for category in path_categories)
+            scope = f"root-{parts[0].casefold()}"
+            if len(parts) > 1 and parts[0].casefold() in {"etc", "opt", "usr", "var"}:
+                scope = f"scope-{parts[0].casefold()}-{parts[1].casefold()}"
+            findings.update(f"{category}@{scope}" for category in path_categories)
             in_theme = len(parts) > 1 and parts[0].casefold() == "opt" and parts[1].casefold() == "chinesethings-theme"
             if in_theme and (member.issym() or member.islnk()):
                 categories.add("inappropriate-theme-symlink")
@@ -180,7 +183,7 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
                 if "/".join(parts).casefold() in SAFE_PRIVATE_KEY_PATHS:
                     content_findings.discard("secret-private-key")
                 categories.update(content_findings)
-                findings.update(f"{finding}@root-{parts[0].casefold()}" for finding in content_findings)
+                findings.update(f"{finding}@{scope}" for finding in content_findings)
                 if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
                     if member.size > MAX_THEME_SVG_BYTES:
                         categories.add("inappropriate-theme-size")

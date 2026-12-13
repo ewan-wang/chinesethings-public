@@ -36,13 +36,21 @@ jobs:
       - name: Check shell syntax
         run: bash -n docker/*.sh scripts/ci/smoke.sh
 
-      - name: Test GHCR release preflight policy
-        run: python3 scripts/release/test_check_ghcr_package.py
+      - name: Test GHCR release policy and image audit
+        run: python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
 
       - name: Build local image for this native architecture
         env:
           PLATFORM: linux/${{ matrix.arch }}
         run: docker buildx build --platform "$PLATFORM" --load --tag chinesethings-ci:smoke .
+
+      - name: Audit local image configuration and every layer without publishing findings
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/ci-image.tar"
+          trap 'rm -f "$archive"' EXIT
+          docker save --output "$archive" chinesethings-ci:smoke
+          python3 scripts/release/audit_image.py --archive "$archive" --image chinesethings-ci:smoke
 
       - name: Lint theme PHP in the pinned WordPress image
         run: >-

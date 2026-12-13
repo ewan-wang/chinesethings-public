@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Fail-closed, value-redacting audit of a Docker image archive and every layer."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+import sys
+import tarfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO
+
+
+SECRET_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+        rb"\bAKIA[0-9A-Z]{16}\b",
+        rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b",
+        rb"\b(?:[a-z0-9]+[_-])*(?:password|passwd|secret|token|api[_-]?key|access[_-]?(?:key|token)|auth[_-]?token|credential|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?(?!\$|%|\{)([A-Za-z0-9+/=_-]{8,})",
+    )
+)
+SECRET_OVERLAP = 512
+SECRET_CHUNK = 1024 * 1024
+DATABASE_SUFFIXES = (".sql", ".sql.gz", ".wpress", ".db", ".sqlite", ".sqlite3", ".ibd", ".ibdata")
+INTERNAL_ROOTS = {"artifacts", "backup", "backups", "docs", "dumps", "k8s", "scripts"}
+INTERNAL_ROOT_FILES = {
+    ".dockerignore",
+    ".gitignore",
+    "agents.md",
+    "claude.md",
+    "dockerfile",
+    "gemini.md",
+    "readme.md",
+}
+INTERNAL_PARTS = {".git", ".github", ".hg", ".svn", "node_modules", "__pycache__"}
+THEME_SUFFIXES = {".css", ".php", ".svg"}
+UNAPPROVED_THEME_MEDIA = re.compile(r"\.(?:avif|bmp|gif|ico|jpe?g|mp[34]|pdf|png|webp|woff2?|ttf|otf|zip)$", re.I)
+MAX_THEME_SVG_BYTES = 4 * 1024 * 1024
+UNSAFE_SVG = re.compile(
+    rb"<\s*(?:script|foreignObject)\b|\bon[a-z]+\s*=|"
+    rb"\bhref\s*=\s*[\"']\s*(?:https?:|//|data:|javascript:)",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    layers_scanned: int
+    files_scanned: int
+
+
+class ImageAuditError(ValueError):
+    """A content-free reason code; never includes image values or paths."""
+
+
+def _safe_archive_path(name: str) -> tuple[str, ...] | None:
+    path = PurePosixPath(name)
+    parts = tuple(part for part in path.parts if part not in ("/", ".", ""))
+    if path.is_absolute() or ".." in parts:
+        return None
+    return parts
+
+
+def _path_categories(parts: tuple[str, ...], *, is_directory: bool) -> set[str]:
+    categories: set[str] = set()
+    lowered = tuple(part.casefold() for part in parts)
+    if not lowered:
+        return categories
+
+    if any(part in INTERNAL_PARTS for part in lowered):
+        categories.add("internal-files")
+    if lowered[0] in INTERNAL_ROOTS or lowered[-1] in INTERNAL_ROOT_FILES:
+        categories.add("internal-files")
+    if any(part == ".env" or part.startswith(".env.") for part in lowered):
+        categories.add("internal-files")
+
+    for index, part in enumerate(lowered[:-1]):
+        if part == "wp-content" and lowered[index + 1] in {"uploads", "cache", "upgrade", "backup", "backups"}:
+            if len(lowered) > index + 2 or not is_directory:
+                categories.add("wordpress-data")
+        if part in {"var", "srv", "usr"} and index + 1 < len(lowered) and lowered[index + 1] in {"lib", "data"}:
+            if any(item in {"mysql", "mariadb", "postgresql"} for item in lowered[index + 2 :]):
+                categories.add("wordpress-data")
+
+    basename = lowered[-1]
+    if basename == "wp-config.php" or basename.endswith(DATABASE_SUFFIXES):
+        categories.add("wordpress-data")
+    if "wp-content" in lowered:
+        wp_content_index = lowered.index("wp-content")
+        data_parts = lowered[wp_content_index + 1 :]
+        if any(
+            segment in {"uploads", "cache", "upgrade", "backup", "backups"}
+            and (index < len(data_parts) - 1 or not is_directory)
+            for index, segment in enumerate(data_parts)
+        ):
+            categories.add("wordpress-data")
+
+    theme_index = next((i for i, part in enumerate(lowered) if part == "chinesethings-theme"), None)
+    if theme_index is not None and not is_directory:
+        suffix = PurePosixPath(basename).suffix.casefold()
+        if suffix not in THEME_SUFFIXES:
+            categories.add("inappropriate-assets")
+        if UNAPPROVED_THEME_MEDIA.search(basename):
+            categories.add("inappropriate-assets")
+    return categories
+
+
+def _content_categories(stream: BinaryIO) -> set[str]:
+    categories: set[str] = set()
+    tail = b""
+    while True:
+        chunk = stream.read(SECRET_CHUNK)
+        if not chunk:
+            break
+        window = tail + chunk
+        if any(pattern.search(window) for pattern in SECRET_PATTERNS):
+            categories.add("secrets")
+        tail = window[-SECRET_OVERLAP:]
+    return categories
+
+
+def _read_member(archive: tarfile.TarFile, name: str) -> bytes:
+    member = archive.getmember(name)
+    if not member.isfile():
+        raise ImageAuditError("invalid-archive")
+    stream = archive.extractfile(member)
+    if stream is None:
+        raise ImageAuditError("invalid-archive")
+    with stream:
+        return stream.read()
+
+
+def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
+    categories: set[str] = set()
+    files_scanned = 0
+    with tarfile.open(fileobj=layer_stream, mode="r:*") as layer:
+        for member in layer:
+            parts = _safe_archive_path(member.name)
+            if parts is None:
+                categories.add("internal-files")
+                continue
+            categories.update(_path_categories(parts, is_directory=member.isdir()))
+            in_theme = len(parts) > 1 and parts[0].casefold() == "opt" and parts[1].casefold() == "chinesethings-theme"
+            if in_theme and (member.issym() or member.islnk()):
+                categories.add("inappropriate-assets")
+            if not member.isfile():
+                continue
+            stream = layer.extractfile(member)
+            if stream is None:
+                categories.add("invalid-archive")
+                continue
+            files_scanned += 1
+            with stream:
+                categories.update(_content_categories(stream))
+                if in_theme and PurePosixPath(parts[-1]).suffix.casefold() == ".svg":
+                    if member.size > MAX_THEME_SVG_BYTES:
+                        categories.add("inappropriate-assets")
+                    else:
+                        stream.seek(0)
+                        svg_content = stream.read(MAX_THEME_SVG_BYTES)
+                        if UNSAFE_SVG.search(svg_content):
+                            categories.add("inappropriate-assets")
+    return categories, files_scanned
+
+
+def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditReport:
+    """Audit image config and every filesystem layer; report no values or paths."""
+    categories: set[str] = set()
+    files_scanned = 0
+    layers_scanned = 0
+    try:
+        with tarfile.open(archive_path, mode="r:*") as archive:
+            outer_members = archive.getmembers()
+            outer_names = [member.name for member in outer_members]
+            if len(outer_names) != len(set(outer_names)) or "manifest.json" not in outer_names:
+                raise ImageAuditError("invalid-archive")
+            names = set(outer_names)
+            manifest_bytes = _read_member(archive, "manifest.json")
+            categories.update(_content_categories(io.BytesIO(manifest_bytes)))
+            manifest = json.loads(manifest_bytes)
+            if not isinstance(manifest, list) or len(manifest) != 1:
+                raise ImageAuditError("expected-single-image")
+            image = manifest[0]
+            if not isinstance(image, dict) or expected_image not in (image.get("RepoTags") or []):
+                raise ImageAuditError("expected image tag")
+            config_name = image.get("Config")
+            layers = image.get("Layers")
+            if (
+                not isinstance(config_name, str)
+                or not isinstance(layers, list)
+                or not layers
+                or any(not isinstance(layer, str) for layer in layers)
+            ):
+                raise ImageAuditError("invalid-archive")
+            if _safe_archive_path(config_name) is None or any(_safe_archive_path(layer) is None for layer in layers):
+                raise ImageAuditError("invalid-archive")
+            config_bytes = _read_member(archive, config_name)
+            categories.update(_content_categories(io.BytesIO(config_bytes)))
+            config = json.loads(config_bytes)
+            diff_ids = config.get("rootfs", {}).get("diff_ids")
+            if not isinstance(diff_ids, list) or len(layers) != len(diff_ids):
+                raise ImageAuditError("invalid-archive")
+            referenced_members = {"manifest.json", config_name, *layers}
+            for member in outer_members:
+                if member.isfile() and member.name not in referenced_members:
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        raise ImageAuditError("invalid-archive")
+                    with stream:
+                        categories.update(_content_categories(stream))
+            for layer_name in layers:
+                if not isinstance(layer_name, str) or layer_name not in names:
+                    raise ImageAuditError("invalid-archive")
+                layer_member = archive.getmember(layer_name)
+                layer_stream = archive.extractfile(layer_member)
+                if layer_stream is None:
+                    raise ImageAuditError("invalid-archive")
+                with layer_stream:
+                    layer_categories, layer_files = _audit_layer(layer_stream)
+                categories.update(layer_categories)
+                files_scanned += layer_files
+                layers_scanned += 1
+    except ImageAuditError:
+        raise
+    except (OSError, tarfile.TarError, json.JSONDecodeError, KeyError, TypeError, ValueError, AttributeError):
+        raise ImageAuditError("invalid-archive") from None
+
+    if categories:
+        raise ImageAuditError(",".join(sorted(categories)))
+    return AuditReport(layers_scanned=layers_scanned, files_scanned=files_scanned)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--archive", required=True, type=Path)
+    parser.add_argument("--image", required=True)
+    args = parser.parse_args()
+    try:
+        report = audit_image_archive(args.archive, args.image)
+    except ImageAuditError as error:
+        print(f"Image audit rejected the image (categories={error}).", file=sys.stderr)
+        return 1
+    print(
+        "Image audit passed: "
+        f"{report.layers_scanned} layers and {report.files_scanned} files checked; "
+        "no prohibited secrets, WordPress data, internal files, or inappropriate assets found."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

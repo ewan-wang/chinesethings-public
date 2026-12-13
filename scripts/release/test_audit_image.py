@@ -87,7 +87,17 @@ class AuditImageTests(unittest.TestCase):
     def test_scans_secret_content_in_every_layer_without_disclosing_it(self):
         with self.assertRaises(ImageAuditError) as caught:
             self.audit(
-                [make_layer({"var/lib/app/config": "-----BEGIN PRIVATE KEY-----top-secret-value"})]
+                [
+                    make_layer(
+                        {
+                            "var/lib/app/config": "-----BEGIN PRIVATE KEY-----\n"
+                            + "A" * 48
+                            + "\n"
+                            + "B" * 48
+                            + "\n-----END PRIVATE KEY-----"
+                        }
+                    )
+                ]
             )
         self.assertIn("secret-private-key@scope-var-lib@layer-0", str(caught.exception))
         self.assertNotIn("top-secret-value", str(caught.exception))

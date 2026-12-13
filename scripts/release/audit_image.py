@@ -16,7 +16,15 @@ from typing import BinaryIO
 
 
 SECRET_PATTERNS = (
-    ("secret-private-key", re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----", re.IGNORECASE)),
+    (
+        "secret-private-key",
+        re.compile(
+            rb"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----\r?\n"
+            rb"(?:[A-Za-z0-9+/]{32,}={0,2}\r?\n){2,}"
+            rb"-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----",
+            re.IGNORECASE,
+        ),
+    ),
     ("secret-cloud-key-id", re.compile(rb"\bAKIA[0-9A-Z]{16}\b", re.IGNORECASE)),
     ("secret-github-token", re.compile(rb"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b", re.IGNORECASE)),
     (

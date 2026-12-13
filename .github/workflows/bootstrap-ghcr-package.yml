@@ -30,7 +30,7 @@ jobs:
           [[ "$GH_REPOSITORY" == ewan-wang/chinesethings-public ]]
           [[ "$GH_ACTOR" == ewan-wang ]]
 
-      - name: Build and push a harmless text-only scratch image, then delete its tag
+      - name: Build and push a harmless text-only scratch image for later cleanup
         env:
           GH_TOKEN: ${{ github.token }}
           GH_ACTOR: ${{ github.actor }}
@@ -48,7 +48,8 @@ jobs:
           printf 'GHCR package bootstrap only; no application content.\n' > "$context/bootstrap.txt"
           printf "%s" "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false --tag "$IMAGE:$image_tag" --push "$context"
-          version_id=$(gh api --paginate "/user/packages/container/chinesethings-public/versions?per_page=100" --jq ".[] | select(any(.metadata.container.tags[]?; . == \"$image_tag\")) | .id" | head -n 1)
-          [[ "$version_id" =~ ^[0-9]+$ ]]
-          gh api --method DELETE "/user/packages/container/chinesethings-public/versions/$version_id"
-          echo "Pushed harmless text-only image $IMAGE:$image_tag and deleted its package version." >> "$GITHUB_STEP_SUMMARY"
+          {
+            printf '%s\n' "Pushed harmless text-only placeholder: $IMAGE:$image_tag."
+            echo 'The placeholder remains until private package metadata and anonymous pull denial are verified and a formal image exists.'
+            echo 'Remove this disposable tag in a separate cleanup after those checks.'
+          } >> "$GITHUB_STEP_SUMMARY"

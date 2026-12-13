@@ -161,6 +161,8 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
             if parts is None:
                 categories.add("internal-unsafe-path")
                 continue
+            if not parts:
+                continue
             path_categories = _path_categories(parts, is_directory=member.isdir())
             categories.update(path_categories)
             scope = f"root-{parts[0].casefold()}"

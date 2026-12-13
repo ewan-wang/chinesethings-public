@@ -15,8 +15,12 @@ def make_layer(files):
     output = io.BytesIO()
     with tarfile.open(fileobj=output, mode="w") as layer:
         for name, content in files.items():
-            data = content.encode()
             member = tarfile.TarInfo(name)
+            if name == ".":
+                member.type = tarfile.DIRTYPE
+                layer.addfile(member)
+                continue
+            data = content.encode()
             member.size = len(data)
             layer.addfile(member, io.BytesIO(data))
     return output.getvalue()
@@ -69,7 +73,7 @@ class AuditImageTests(unittest.TestCase):
     def test_accepts_safe_layers_and_approved_theme_assets(self):
         report = self.audit(
             [
-                make_layer({"usr/bin/php": "binary placeholder"}),
+                make_layer({".": "", "usr/bin/php": "binary placeholder"}),
                 make_layer(
                     {
                         "opt/chinesethings-theme/index.php": "<?php echo 'hello';",

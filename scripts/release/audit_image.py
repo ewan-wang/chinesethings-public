@@ -170,6 +170,7 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], int]:
 def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditReport:
     """Audit image config and every filesystem layer; report no values or paths."""
     categories: set[str] = set()
+    findings: set[str] = set()
     files_scanned = 0
     layers_scanned = 0
     try:
@@ -180,7 +181,9 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
                 raise ImageAuditError("invalid-archive")
             names = set(outer_names)
             manifest_bytes = _read_member(archive, "manifest.json")
-            categories.update(_content_categories(io.BytesIO(manifest_bytes)))
+            manifest_categories = _content_categories(io.BytesIO(manifest_bytes))
+            categories.update(manifest_categories)
+            findings.update(f"{category}@manifest" for category in manifest_categories)
             manifest = json.loads(manifest_bytes)
             if not isinstance(manifest, list) or len(manifest) != 1:
                 raise ImageAuditError("expected-single-image")
@@ -199,7 +202,9 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
             if _safe_archive_path(config_name) is None or any(_safe_archive_path(layer) is None for layer in layers):
                 raise ImageAuditError("invalid-archive")
             config_bytes = _read_member(archive, config_name)
-            categories.update(_content_categories(io.BytesIO(config_bytes)))
+            config_categories = _content_categories(io.BytesIO(config_bytes))
+            categories.update(config_categories)
+            findings.update(f"{category}@image-config" for category in config_categories)
             config = json.loads(config_bytes)
             diff_ids = config.get("rootfs", {}).get("diff_ids")
             if not isinstance(diff_ids, list) or len(layers) != len(diff_ids):
@@ -211,8 +216,10 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
                     if stream is None:
                         raise ImageAuditError("invalid-archive")
                     with stream:
-                        categories.update(_content_categories(stream))
-            for layer_name in layers:
+                        extra_categories = _content_categories(stream)
+                    categories.update(extra_categories)
+                    findings.update(f"{category}@archive-metadata" for category in extra_categories)
+            for layer_index, layer_name in enumerate(layers):
                 if not isinstance(layer_name, str) or layer_name not in names:
                     raise ImageAuditError("invalid-archive")
                 layer_member = archive.getmember(layer_name)
@@ -222,6 +229,7 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
                 with layer_stream:
                     layer_categories, layer_files = _audit_layer(layer_stream)
                 categories.update(layer_categories)
+                findings.update(f"{category}@layer-{layer_index}" for category in layer_categories)
                 files_scanned += layer_files
                 layers_scanned += 1
     except ImageAuditError:
@@ -230,7 +238,7 @@ def audit_image_archive(archive_path: str | Path, expected_image: str) -> AuditR
         raise ImageAuditError("invalid-archive") from None
 
     if categories:
-        raise ImageAuditError(",".join(sorted(categories)))
+        raise ImageAuditError(",".join(sorted(findings)))
     return AuditReport(layers_scanned=layers_scanned, files_scanned=files_scanned)
 
 

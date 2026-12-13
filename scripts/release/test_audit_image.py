@@ -71,7 +71,9 @@ class AuditImageTests(unittest.TestCase):
                 [make_layer({"var/lib/app/config": "-----BEGIN PRIVATE KEY-----top-secret-value"})]
             )
         self.assertIn("secrets", str(caught.exception))
+        self.assertIn("layer-0", str(caught.exception))
         self.assertNotIn("top-secret-value", str(caught.exception))
+        self.assertNotIn("var/lib/app/config", str(caught.exception))
 
     def test_scans_image_configuration_for_secret_values(self):
         config = {

@@ -60,7 +60,16 @@ class AuditImageTests(unittest.TestCase):
             [
                 make_layer(
                     {
-                        "etc/ssl/private/ssl-cert-snakeoil.key": "-----BEGIN PRIVATE KEY-----public-base-test-key",
+                        "etc/ssl/private/ssl-cert-snakeoil.key": "-----BEGIN PRIVATE KEY-----\n"
+                        + "A" * 48
+                        + "\n"
+                        + "B" * 48
+                        + "\n-----END PRIVATE KEY-----",
+                        "usr/lib/x86_64-linux-gnu/libgnutls.so.30.40.3": "-----BEGIN PRIVATE KEY-----\n"
+                        + "A" * 48
+                        + "\n"
+                        + "B" * 48
+                        + "\n-----END PRIVATE KEY-----",
                         "usr/src/wordpress/README.md": "Upstream WordPress release notes.",
                         "usr/src/wordpress/wp-config-sample.php": "DB_PASSWORD=password_here; define('DB_PASSWORD', 'password_here');",
                         "usr/lib/system/catalog.db": "public package metadata",

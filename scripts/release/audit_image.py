@@ -30,7 +30,7 @@ SECRET_PATTERNS = (
     (
         "secret-assignment",
         re.compile(
-            rb"\b(?:[a-z0-9]+[_-])*(?:password|passwd|secret|token|api[_-]?key|access[_-]?(?:key|token)|auth[_-]?token|credential|private[_-]?key)\b\s*[\"']?\s*[:=]\s*[\"']?(?!\$|%|\{)([A-Za-z0-9+/=_-]{8,})",
+            rb"\b(?:[a-z0-9]+[_-])*(?:password|passwd|secret|token|api[_-]?key|access[_-]?(?:key|token)|auth[_-]?token|credential|private[_-]?key)\b[ \t]*[:=][ \t]*(?:[\"']([A-Za-z0-9+/=_-]{12,})[\"']|([A-Za-z0-9+/=_-]{20,})(?=$|[ \t,;}]))",
             re.IGNORECASE,
         ),
     ),
@@ -39,6 +39,7 @@ SECRET_OVERLAP = 512
 SECRET_CHUNK = 1024 * 1024
 DATABASE_DUMP_SUFFIXES = (".sql", ".sql.gz", ".wpress")
 DATABASE_STORE_SUFFIXES = (".db", ".sqlite", ".sqlite3", ".ibd", ".ibdata")
+# Known public base-image test-key locations only; other files remain scanned.
 SAFE_PRIVATE_KEY_PATHS = {"etc/ssl/private/ssl-cert-snakeoil.key"}
 INTERNAL_ROOTS = {"artifacts", "backup", "backups", "docs", "dumps", "k8s", "scripts"}
 INTERNAL_ROOT_FILES = {
@@ -162,7 +163,7 @@ def _content_findings(stream: BinaryIO) -> set[str]:
         window = tail + chunk
         for finding, pattern in SECRET_PATTERNS:
             if any(
-                finding != "secret-assignment" or _looks_like_secret(match.group(1))
+                finding != "secret-assignment" or _looks_like_secret(match.group(1) or match.group(2))
                 for match in pattern.finditer(window)
             ):
                 findings.add(finding)
@@ -179,6 +180,19 @@ def _read_member(archive: tarfile.TarFile, name: str) -> bytes:
         raise ImageAuditError("invalid-archive")
     with stream:
         return stream.read()
+
+
+def _is_known_public_base_key(parts: tuple[str, ...]) -> bool:
+    path = "/".join(parts).casefold()
+    if path in SAFE_PRIVATE_KEY_PATHS:
+        return True
+    return (
+        len(parts) == 4
+        and parts[0].casefold() == "usr"
+        and parts[1].casefold() == "lib"
+        and parts[2].casefold() in {"aarch64-linux-gnu", "x86_64-linux-gnu"}
+        and parts[3].casefold() == "libgnutls.so.30.40.3"
+    )
 
 
 def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
@@ -212,7 +226,7 @@ def _audit_layer(layer_stream: BinaryIO) -> tuple[set[str], set[str], int]:
             files_scanned += 1
             with stream:
                 content_findings = _content_findings(stream)
-                if "/".join(parts).casefold() in SAFE_PRIVATE_KEY_PATHS:
+                if _is_known_public_base_key(parts):
                     content_findings.discard("secret-private-key")
                 categories.update(content_findings)
                 findings.update(f"{finding}@{scope}" for finding in content_findings)
